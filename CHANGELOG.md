@@ -6,8 +6,25 @@ All notable changes to Scrollcase are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-09-28
+
 ### Added
 
+- **`build --codesign-entitlements <plist>` gives a code-signed box's executables their
+  entitlements.** The hardened runtime ignores `DYLD_*` variables, so a program started with
+  `DYLD_LIBRARY_PATH` stopped starting once signed; `com.apple.security.cs.allow-dyld-environment-variables`
+  restores it. Executables only, and refused without `--codesign` or when the file is missing.
+
+## [1.3.0] — 2026-09-28
+
+### Added
+
+- **`build --codesign <identity>` signs a macOS box for Apple notarization.** Every Mach-O
+  executable, dynamic library and bundle in the payload is signed with the given identity, the hardened runtime and a secure timestamp, and
+  each signature is verified, before the self-test — so the box is proven to run signed, and an
+  application embedding it passes notarization, which unpacks nested archives. Opt-in, refused for
+  targets that are not macOS, and never a default: Apple's timestamps make a code-signed archive
+  differ between builds.
 - **A new Updating Boxes guide separates rebuilds from downloads and lifecycle changes.** It covers
   code, configuration, dependency and asset updates for `python`, `node` and `native` runtimes;
   explains embedded, deferred and application-managed files; and shows how cached assets,
