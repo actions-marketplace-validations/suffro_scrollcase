@@ -1,5 +1,7 @@
 import { createWriteStream } from 'node:fs';
 import {
+  chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -14,10 +16,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as tar from 'tar';
 import yazl from 'yazl';
 import {
+  applyArchiveFileModes,
+  createDeterministicZip,
   extractScrollArchive,
   extractZipArchive,
   listZipEntries,
 } from '../../src/build/archive.mjs';
+import { boxTargetAdapters } from '../../src/contract/targets.mjs';
 import { collectFiles, fileExists, safeRelativePath } from '../../src/build/filesystem.mjs';
 
 const created = [];
@@ -42,6 +47,31 @@ async function writeZip(path, entries) {
 }
 
 describe('archive boundaries', () => {
+  it.runIf(process.platform !== 'win32')('normalises regular modes without chmod through a script-directory link', async () => {
+    const root = await scratch();
+    await mkdir(join(root, 'venv', 'bin'), { recursive: true });
+    await writeFile(join(root, 'data'), 'data');
+    await chmod(join(root, 'data'), 0o755);
+    await symlink('../../data', join(root, 'venv', 'bin', 'alias'));
+    const adapter = boxTargetAdapters().find(({ platform }) => platform === 'linux');
+    await applyArchiveFileModes(root, adapter, { runtimeId: 'python' });
+    expect((await lstat(join(root, 'data'))).mode & 0o777).toBe(0o644);
+    expect((await lstat(join(root, 'venv', 'bin', 'alias'))).isSymbolicLink()).toBe(true);
+  });
+  for (const adapter of boxTargetAdapters()) {
+    it(`synthesises declared-member modes for ${adapter.id} independently of the host`, async () => {
+      const root = await scratch();
+      const payload = join(root, 'payload');
+      await mkdir(payload);
+      await writeFile(join(payload, 'tool'), 'executable');
+      await writeFile(join(payload, 'data'), 'ordinary');
+      const archive = join(root, 'box.zip');
+      await createDeterministicZip(payload, archive, adapter, { runtimeId: 'native', executablePaths: ['tool'] });
+      const entries = await listZipEntries(archive);
+      expect(entries.find(({ path }) => path === 'tool').mode).toBe(adapter.platform === 'windows' ? 0o644 : 0o755);
+      expect(entries.find(({ path }) => path === 'data').mode).toBe(0o644);
+    });
+  }
   it('rejects traversal and absolute path spellings before joining them to a destination', () => {
     for (const path of ['', '../escape', 'safe/../../escape', '/absolute', 'C:/absolute', 'a//b']) {
       expect(() => safeRelativePath(path), path).toThrow(/Unsafe relative path/);

@@ -6,6 +6,37 @@ All notable changes to Scrollcase are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-11-05
+
+### Added
+
+- **`assetArchives[].executables` declares executable expanded members.** Paths are relative to
+  the archive's destination after stripping. The build rejects missing or non-regular members,
+  links and link traversal, unsafe or duplicate paths, and declarations removed by pruning.
+  Linux and macOS receive synthesized `0755` modes; Windows validates the same declarations and
+  continues to use extensions. This optional build-input field stays in schema version 3 and
+  requires a newer builder; existing consumers need no format upgrade.
+- **`executablePaths` declares helpers the solved environment installs.** Literal paths under
+  `venv/`, for an executable a package keeps outside the scripts directory, which until now always
+  shipped as `0644`. A path outside `venv/`, or one an asset, local file or archive destination
+  already owns, is refused when the scroll is read; after pruning, each path must be a regular file
+  reached without a link. Same modes, Windows behaviour and schema-version-3 compatibility as
+  `assetArchives[].executables`.
+
+### Fixed
+
+- ZIP asset archives reject links before copying, matching the existing TAR asset boundary.
+- **Build self-tests and parity now see the file modes the consumer receives.** Regular POSIX
+  files receive the archive writer's synthesized modes before testing; links are skipped and
+  Windows keeps its extension-based behavior. Boxes that passed only because of inherited
+  build-directory executable bits now fail at build time, where their users already failed.
+  Declare the helper on its archive entry, asset or local file, or in `executablePaths` when the
+  environment installs it, and rebuild. A static inventory of all 20 effective repository
+  example/demo scrolls found no asset archives and no entry points missing declarations; the large
+  CI-signed demos were not rebuilt. Dependency helpers outside runtime script paths may still
+  expose missing declarations during a real build. On Windows a self-test failure keeps its
+  original error with no mode hint.
+
 ## [1.4.0] — 2026-09-28
 
 ### Added

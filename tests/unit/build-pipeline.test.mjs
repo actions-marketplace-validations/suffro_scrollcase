@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
@@ -23,6 +23,8 @@ import { configureWorkspace, resetWorkspace } from '../../src/build/workspace.mj
 import { generateSigningKey, signDocument } from '../../src/sign/index.mjs';
 import { boxTargetAdapters, boxTargetId, decodeDocumentPayload, documentKinds } from '../../src/contract/index.mjs';
 import { runtimeAdapter } from '../../src/contract/runtimes.mjs';
+import { writeAssetArchive } from '../helpers/asset-archive.mjs';
+import { run as runProcess } from '../../src/build/process.mjs';
 
 // The pipeline is the same on every platform, but the native-host gate (rightly) refuses to build
 // a box for any other one — so the test scroll targets whatever host the suite is running on.
@@ -159,14 +161,22 @@ function fakeToolchain(payloadDir, {
   // What the box starts. A native box starts a file the scroll brought in, and its packed prefix
   // carries no interpreter at all — so both are parameters rather than the Python answer baked in.
   interpreter = true,
+  interpreterContents = null,
   entrySegments = ENTRY_SEGMENTS,
   selfTestCommand = join(payloadDir, ...ENTRY_SEGMENTS),
+  // Files a package installs in the prefix, relative to it, written with mode 0755 the way conda
+  // installs a helper binary — so a test can prove the box does not inherit that bit.
+  prefixFiles = {},
 } = {}) {
   const run = function run(command, args = [], options = {}) {
     if (command === 'pixi' && args[0] === 'install') {
       const manifest = args[args.indexOf('--manifest-path') + 1];
       const prefix = join(dirname(manifest), '.pixi', 'envs', 'default');
-      if (interpreter) writeDeep(join(prefix, ...entrySegments.slice(1)), '#!/bin/sh\nexit 0\n');
+      if (interpreter) {
+        const entry = join(prefix, ...entrySegments.slice(1));
+        writeDeep(entry, interpreterContents ?? '#!/bin/sh\nexit 0\n');
+        if (interpreterContents && process.platform !== 'win32') chmodSync(entry, 0o755);
+      }
       if (consoleScript) {
         // What conda actually generates: the *build machine's* interpreter, reached through the
         // shell trampoline it falls back to when an absolute shebang would be too long.
@@ -189,6 +199,11 @@ function fakeToolchain(payloadDir, {
           : ['lib', `python${PYTHON_VERSION.split('.').slice(0, 2).join('.')}`, 'site-packages'];
         writeDeep(join(prefix, ...sitePackages, ...modulePath.slice(0, -1), `${modulePath.at(-1)}.py`),
           'print("module ready")\n');
+      }
+      for (const [path, contents] of Object.entries(prefixFiles)) {
+        const file = join(prefix, ...path.split('/'));
+        writeDeep(file, contents);
+        if (process.platform !== 'win32') chmodSync(file, 0o755);
       }
       plantPrefixSymlinks(prefix);
       return '';
@@ -271,6 +286,204 @@ describe('the build pipeline', () => {
     const scrollId = identity.scrollId ?? `${identity.boxId}-${boxTargetId(identity.target)}`;
     return { root, scrollDir, keys, payloadDir: join(root, '.scrollcase', 'build', scrollId, 'payload') };
   }
+
+  async function archiveProject({ format = 'tar.gz', archive = {}, scroll = {} } = {}) {
+    const upstream = await mkdtemp(join(tmpdir(), 'scrollcase-upstream-'));
+    created.push(upstream);
+    const { bytes } = await writeAssetArchive(upstream, { format });
+    const project = await makeProject({
+      ...SCROLL,
+      assets: [{
+        url: `https://assets.example.org/source.${format}`,
+        relativePath: `cache/source.${format}`,
+        sizeBytes: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      }],
+      assetArchives: [{
+        relativePath: `cache/source.${format}`, format, destination: 'tools',
+        stripComponents: 1, executables: ['bin/tool'], ...archive,
+      }],
+      ...scroll,
+    });
+    return {
+      ...project,
+      options: {
+        ...project.keys,
+        ...fakeToolchain(project.payloadDir),
+        fetchImpl: async () => ({ ok: true, status: 200, body: Readable.from([bytes]) }),
+        log: () => {},
+      },
+    };
+  }
+
+  for (const format of ['zip', 'tar', 'tar.gz']) {
+    it(`builds and rebuilds a declared ${format} member byte-identically`, async () => {
+      const { options } = await archiveProject({ format });
+      const first = await buildBox(SCROLL_REF, options);
+      const firstBytes = await readFile(first.archivePath);
+      const modes = await zipModes(first.archivePath);
+      expect(modes.get('tools/bin/tool')).toBe(process.platform === 'win32' ? 0o100644 : 0o100755);
+      expect(modes.has(`cache/source.${format}`)).toBe(false);
+      const second = await buildBox(SCROLL_REF, options);
+      expect(await readFile(second.archivePath)).toEqual(firstBytes);
+      expect(second.archiveSha256).toBe(first.archiveSha256);
+      await expect(verifyBox(second.releasePath, { publicPath: options.publicPath, log: () => {} }))
+        .resolves.toMatchObject({ status: 'passed' });
+    });
+  }
+
+  for (const pruned of ['tools/bin/tool', 'tools/bin', 'tools']) {
+    it(`refuses prunePaths removing the executable through ${pruned}`, async () => {
+      const { options } = await archiveProject({ scroll: { prunePaths: [pruned] } });
+      await expect(buildBox(SCROLL_REF, options))
+        .rejects.toThrow(/assetArchives\[\]\.executables.*bin\/tool.*prunePaths/);
+    });
+  }
+
+  it('lets a native box start a declared archive member', async () => {
+    const { options, payloadDir } = await archiveProject({
+      scroll: {
+        runtime: { id: 'native' },
+        execution: { kind: 'native-binary', binary: 'tools/bin/tool', defaultArgs: [] },
+        selfTest: { commands: [{ args: [] }] },
+      },
+    });
+    await expect(buildBox(SCROLL_REF, {
+      ...options,
+      ...fakeToolchain(payloadDir, { interpreter: false, selfTestCommand: join(payloadDir, 'tools', 'bin', 'tool') }),
+    })).resolves.toMatchObject({ archiveSha256: expect.any(String) });
+  });
+
+  for (const declared of [false, true]) {
+    it.runIf(process.platform !== 'win32')(`self-tests a real archive helper with declared=${declared}`, async () => {
+      const layout = runtimeAdapter('node').layout(HOST_ADAPTER);
+      const { options, payloadDir } = await archiveProject({
+        archive: { executables: declared ? ['bin/tool'] : [] },
+        scroll: {
+          runtime: { id: 'node', version: process.versions.node },
+          selfTest: {
+            imports: ['node:child_process'],
+            code: 'require("node:child_process").execFileSync("./tools/bin/tool", { stdio: "inherit" });',
+          },
+        },
+      });
+      const messages = [];
+      const build = () => buildBox(SCROLL_REF, {
+        ...options,
+        ...fakeToolchain(payloadDir, {
+          entrySegments: layout.entryPoint.split('/'),
+          selfTestCommand: join(payloadDir, ...layout.entryPoint.split('/')),
+          // A small fixture interpreter forwards the real invocation to Node without copying and
+          // compressing the host's entire executable in every unit test. The scroll's actual probe
+          // code, argument vector and helper launch run, rather than an assertion replacing them.
+          interpreterContents: `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' "$@"\n`,
+          onSelfTest: ({ command, args, options }) => {
+            expect(runProcess(command, args, { ...options, capture: true }))
+              .toBe('archive-member-ok');
+          },
+        }),
+        log: (message) => messages.push(message),
+      });
+      if (declared) {
+        await expect(build()).resolves.toMatchObject({ archiveSha256: expect.any(String) });
+      } else {
+        await expect(build()).rejects.toThrow(/Self-test failed.*tools\/bin\/tool.*EACCES.*If a helper lost.*assetArchives\[\]\.executables.*executablePaths/s);
+        expect(messages).not.toContain('Creating deterministic archive');
+        expect(statSync(join(payloadDir, 'tools', 'bin', 'tool')).mode & 0o777).toBe(0o644);
+      }
+    });
+  }
+
+  const ENVIRONMENT_HELPER = 'lib/pkg/bin/helper';
+  const environmentHelperFiles = {
+    [ENVIRONMENT_HELPER]: '#!/bin/sh\nprintf environment-helper-ok\n',
+    'lib/pkg/README': 'not a program\n',
+  };
+
+  for (const declared of [false, true]) {
+    it.runIf(process.platform !== 'win32')(`self-tests a real environment helper with declared=${declared}`, async () => {
+      const layout = runtimeAdapter('node').layout(HOST_ADAPTER);
+      const project = await makeProject({
+        ...SCROLL,
+        runtime: { id: 'node', version: process.versions.node },
+        selfTest: {
+          imports: ['node:child_process'],
+          code: `require("node:child_process").execFileSync("./venv/${ENVIRONMENT_HELPER}", { stdio: "inherit" });`,
+        },
+        executablePaths: declared ? [`venv/${ENVIRONMENT_HELPER}`] : [],
+      });
+      const build = () => buildBox(SCROLL_REF, {
+        ...project.keys,
+        ...fakeToolchain(project.payloadDir, {
+          entrySegments: layout.entryPoint.split('/'),
+          selfTestCommand: join(project.payloadDir, ...layout.entryPoint.split('/')),
+          interpreterContents: `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' "$@"\n`,
+          prefixFiles: environmentHelperFiles,
+          onSelfTest: ({ command, args, options }) => {
+            expect(runProcess(command, args, { ...options, capture: true }))
+              .toBe('environment-helper-ok');
+          },
+        }),
+        log: () => {},
+      });
+      if (declared) {
+        const built = await build();
+        const modes = await zipModes(built.archivePath);
+        expect(modes.get(`venv/${ENVIRONMENT_HELPER}`)).toBe(0o100755);
+        expect(modes.get('venv/lib/pkg/README')).toBe(0o100644);
+      } else {
+        // conda installed it 0755; the box would not, and the build now says so before signing.
+        await expect(build()).rejects.toThrow(/Self-test failed.*venv\/lib\/pkg\/bin\/helper.*EACCES.*executablePaths/s);
+      }
+    });
+  }
+
+  const environmentFailures = {
+    'a path the solve did not produce': [{ executablePaths: ['venv/lib/pkg/bin/missing'] },
+      /executablePaths: "venv\/lib\/pkg\/bin\/missing" is missing \(check the path against the solved environment and prunePaths\)/],
+    'a pruned helper': [{ executablePaths: [`venv/${ENVIRONMENT_HELPER}`], prunePaths: ['venv/lib/pkg'] },
+      /executablePaths: "venv\/lib\/pkg\/bin\/helper" is missing/],
+    'a directory': [{ executablePaths: ['venv/lib/pkg/bin'] },
+      /executablePaths: "venv\/lib\/pkg\/bin" must be a regular file/],
+    // Packing materialises directory links, so `lib/icu/current/` is a real directory by now; a file
+    // link inside the prefix survives as a link on POSIX targets only, and Windows gets the file.
+    ...(process.platform === 'win32' ? {} : {
+      'a prefix link itself': [{ executablePaths: ['venv/lib/icu/pkgdata.inc'] },
+        /executablePaths: "venv\/lib\/icu\/pkgdata\.inc" is a link or traverses a link at venv\/lib\/icu\/pkgdata\.inc/],
+    }),
+  };
+  for (const [name, [declaration, message]] of Object.entries(environmentFailures)) {
+    it(`refuses an environment executable that is ${name}`, async () => {
+      const project = await makeProject({ ...SCROLL, ...declaration });
+      const messages = [];
+      await expect(buildBox(SCROLL_REF, {
+        ...project.keys,
+        ...fakeToolchain(project.payloadDir, { prefixFiles: environmentHelperFiles }),
+        log: (line) => messages.push(line),
+      })).rejects.toThrow(message);
+      expect(messages).not.toContain('Running self-test');
+    });
+  }
+
+  it.runIf(process.platform !== 'win32')('self-tests runtime and declared modes, then normalises files the probe created', async () => {
+    const { options, payloadDir } = await archiveProject();
+    const built = await buildBox(SCROLL_REF, {
+      ...options,
+      ...fakeToolchain(payloadDir, {
+        consoleScript: 'example-cli',
+        onSelfTest: () => {
+          expect(statSync(join(payloadDir, ...ENTRY_SEGMENTS)).mode & 0o777).toBe(0o755);
+          expect(statSync(join(payloadDir, ...HOST_LAYOUT.scriptsDirectory.split('/'), 'example-cli')).mode & 0o777).toBe(0o755);
+          expect(statSync(join(payloadDir, 'tools', 'bin', 'tool')).mode & 0o777).toBe(0o755);
+          expect(statSync(join(payloadDir, 'box.json')).mode & 0o777).toBe(0o644);
+          writeFileSync(join(payloadDir, 'probe-output'), 'probe generated data', { mode: 0o777 });
+        },
+      }),
+    });
+    expect(statSync(join(payloadDir, 'probe-output')).mode & 0o777).toBe(0o644);
+    expect(statSync(join(payloadDir, PAYLOAD_DIGEST_FILE)).mode & 0o777).toBe(0o644);
+    expect((await zipModes(built.archivePath)).get('probe-output')).toBe(0o100644);
+  });
 
   it('rejects the removed flat scroll layout', async () => {
     await makeProject(SCROLL, { commit: false, dirName: SCROLL.scrollId });
@@ -884,7 +1097,13 @@ describe('the build pipeline', () => {
 
   it('refuses to code sign a box that is not for macOS, before tool discovery', async () => {
     // Refused ahead of the native-host gate, so the same assertion holds on every host.
-    const scroll = { ...SCROLL, target: { platform: 'linux', arch: 'x86_64', accelerator: 'cpu' } };
+    // Let the target derive its entry point: keeping the host's Windows path would reject the
+    // contradictory runtime declaration before the code-signing option is ever inspected.
+    const scroll = {
+      ...SCROLL,
+      runtime: { id: RUNTIME_ID, version: PYTHON_VERSION },
+      target: { platform: 'linux', arch: 'x86_64', accelerator: 'cpu' },
+    };
     const { keys } = await makeProject(scroll);
     const calls = [];
     await expect(buildBox(`${SCROLL.boxId}/linux-x86_64-cpu`, {

@@ -112,6 +112,27 @@ describe('editing an existing scroll', () => {
     expect(other.scroll.assets).toHaveLength(1);
   });
 
+  it('preserves archive and environment executable declarations through add, edit and refresh', async () => {
+    const archive = { relativePath: 'source.tar.gz', format: 'tar.gz', destination: 'tools', executables: ['bin/tool'] };
+    const executablePaths = ['venv/lib/pkg/bin/helper'];
+    const { root } = await splitBox({ base: { ...SHARED, assetArchives: [archive], executablePaths } });
+    await writeFile(join(root, 'notice.txt'), 'reviewed');
+    await addFile({ boxId: SHARED.boxId, target: ALL_TARGETS, sourcePath: 'notice.txt', pin: true });
+    await addAsset({ boxId: SHARED.boxId, target: ALL_TARGETS, url: 'https://example.org/data', fetchImpl: servingBytes('data') });
+    await setScrollField({ boxId: SHARED.boxId, target: ALL_TARGETS, field: 'version', value: '1.1.0' });
+    await writeFile(join(root, 'notice.txt'), 'changed after review');
+    expect((await refreshScroll({ boxId: SHARED.boxId })).updated).toEqual(['notice.txt']);
+    await removeScrollEntry({ boxId: SHARED.boxId, target: ALL_TARGETS, field: 'localFiles', relativePath: 'notice.txt' });
+    for (const reference of [REFERENCE, `example-model/${OTHER_TARGET_ID}`]) {
+      const { scroll } = await readScroll(reference);
+      expect(scroll.assetArchives).toEqual([archive]);
+      expect(scroll.executablePaths).toEqual(executablePaths);
+    }
+    const editable = (await editableScrollFields()).map(({ name }) => name);
+    expect(editable).not.toContain('assetArchives');
+    expect(editable).not.toContain('executablePaths');
+  });
+
   it('records an asset for one target only when asked', async () => {
     await splitBox();
     await addAsset({

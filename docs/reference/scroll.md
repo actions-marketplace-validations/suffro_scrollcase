@@ -185,7 +185,7 @@ leave `execution` half from each half, producing a `python-script` that inherite
 | --- | --- |
 | Scalars, and the cohesive objects `target`, `execution`, `parity` | The fragment replaces the base |
 | `assets`, `assetArchives`, `localFiles` | Joined, base entries first. Two entries claiming one `relativePath` is an **error** |
-| `prunePaths`, `uncompressedPaths`, `selfTest.imports`, `selfTest.files` | Joined, base first, repeats dropped |
+| `prunePaths`, `uncompressedPaths`, `executablePaths`, `selfTest.imports`, `selfTest.files` | Joined, base first, repeats dropped |
 | `compatibility`, `environment` | Joined key by key; on a shared key the fragment wins |
 | `selfTest.code` / `selfTest.script` | One slot: a fragment naming either replaces both |
 | `extends` | Dropped — the joined scroll extends nothing |
@@ -593,7 +593,8 @@ refuses to overwrite them.
     "format": "tar.gz",
     "destination": "cache/hello",
     "stripComponents": 1,
-    "removeAfterExtract": true
+    "removeAfterExtract": true,
+    "executables": ["bin/tool", "launch.sh"]
   }
 ]
 ```
@@ -604,6 +605,28 @@ validated and expanded exactly like `tar.gz`. An archive is expanded at build ti
 `embed` field**:
 "leave it out and let the caller fetch it" names nothing that could happen. Version 2 refused that
 combination with a cross-field check; version 3 makes it unspeakable.
+
+`executables` optionally lists regular archive members that need the executable bit. Each path is
+relative to this entry's `destination`, **after** `stripComponents`: the example marks
+`cache/hello/bin/tool` and `cache/hello/launch.sh`. It works with all three formats and with either
+value of `removeAfterExtract`. Empty and absent both declare none. Upstream modes are never inherited.
+
+Paths are literal, with no glob expansion. They use forward slashes, with no absolute or drive
+paths, colons, empty or dot segments, or NULs. Each must come from this archive and be a regular
+file before pruning; missing files,
+directories, links, paths through links and duplicates fail with the field and path named.
+Two archive entries cannot declare the same resulting payload path. A declaration removed by
+`prunePaths` or `removeAfterExtract` also fails, even if a later step would recreate the file.
+
+On Linux and macOS, the declared file ships as `0755`; other files outside the runtime's executable
+paths ship as `0644`. Windows validates every declaration identically, but archive file entries
+remain `0644`: Windows decides executability by extension. The declaration also satisfies the
+guard on a native box's execution binary.
+
+Edit this nested list in `scroll.json`; `edit scroll` intentionally handles scalar fields only.
+Other editing commands and `refresh` preserve it, and base-plus-target joining keeps it with its
+archive entry. This optional build-input field stays within schema version 3. Older Scrollcase
+builders reject it as an unknown property; consumers need no upgrade to read the resulting ZIP.
 
 ### `localFiles`
 
@@ -669,9 +692,32 @@ automatically and does not need repeating here.
 The decision is taken from the scroll alone — nothing opens the file or reads its extension — which
 is what keeps two builds of the same commit byte-identical.
 
+### `executablePaths`
+
+Files the solved environment installs under `venv/` that need the executable bit, beyond the
+runtime's own scripts directory — a helper binary a package keeps in its own directory, for
+instance. Without a declaration such a file ships as `0644`, whatever mode conda gave it on the
+build machine.
+
+```jsonc
+"executablePaths": ["venv/lib/python3.11/site-packages/triton/backends/nvidia/bin/ptxas"]
+```
+
+Paths are **literal**, with no glob expansion, and use the same spelling rules as
+`assetArchives[].executables`: forward slashes, no dot segments, colons or trailing slash. The
+reader refuses a path outside `venv/`, a path an asset or local file brings in (mark that entry
+`"executable": true` instead) and a path under an `assetArchives` destination (declare it in that
+entry's `executables`), so every executable has exactly one declaration.
+
+The build checks each path once the environment is unpacked and pruned: it must be a regular file
+and traverse no link. A path the solve did not produce fails with the field named — which is also
+what happens when an upgrade moves the file, for example to a new `python3.x` directory, so the
+scroll cannot silently go stale. Linux and macOS receive `0755`; Windows validates the same paths
+and keeps deciding executability by extension.
+
 ::: warning Payload paths
 Every path inside the payload (`relativePath`, `destination`, `prunePaths`, `uncompressedPaths`,
-`selfTest.files`) is relative and may never escape the payload root. Absolute paths, `..` segments,
+`executablePaths`, `selfTest.files`) is relative and may never escape the payload root. Absolute paths, `..` segments,
 and drive letters are rejected.
 :::
 
@@ -710,6 +756,15 @@ Supply it later with [`edit scroll`](/reference/cli#edit-scroll), or per build w
 `--publish-base-url`.
 
 ## Self-test
+
+The build applies the exact regular-file modes the archive will carry **before** running the
+self-test and parity. On Linux and macOS an undeclared helper outside the runtime's executable
+paths is `0644`, even when its upstream archive or conda says `0755`. Declare it with
+`assetArchives[].executables`, `assets[].executable` or `localFiles[].executable` as appropriate,
+or with [`executablePaths`](#executablepaths) when the solved environment installs it.
+Self-test failures retain their original error and point to these declarations. Windows validates
+the declarations identically and continues to use extensions rather than POSIX modes, so its
+self-test failures carry no such hint.
 
 Builder checks run with the payload's **own runtime** before the box is archived. Schema
 version 3 signs the probe for a consumer to repeat; it does not carry the richer file or

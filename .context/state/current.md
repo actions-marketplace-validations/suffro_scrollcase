@@ -1,8 +1,48 @@
 # Current State
 
-Last reviewed: 2026-09-28.
+Last reviewed: 2026-11-05.
+
+## Released 2026-11-05
+
+**npm 1.5.0** — tag `v1.5.0` on `86504d3`, published by the Trusted Publishing workflow with
+provenance; PR #15 merged by fast-forward. **GitHub Action `action-v1.1.0`** (annotated) on the
+same commit, with `action-v1` moved there from `ada47e9` (the 1.2.0 builder) and a Latest GitHub
+release. The procedure the Action lacked is now in `CONTRIBUTING.md`. Python `scrollcase-consumer`
+0.5.0 and Rust `scrollcase-consumer` 0.4.0 were not released: only their tests and fixtures changed.
 
 ## In flight
+
+**Executable members of expanded asset archives — released in 1.5.0** — branch
+`feat/archive-member-executables`, based on main at `e512f00` (1.4.0). The declaration, mode-faithful
+self-test, authoring preservation, documentation and three-consumer umask conformance are delivered.
+Linux: Node 645 pass + 1 macOS-only skip; Python 68 pass; Rust 112 pass. A real packed-package build,
+installation and execution under umask 077 pass, including a byte-identical rebuild. The plan,
+decisions, artifact hashes, source inventory and owner-only 1.5.0 release steps are in
+[`../history/archive-member-executables-plan.md`](../history/archive-member-executables-plan.md).
+
+**Executables inside the solved environment — delivered on the same branch.** A helper a package
+installs in the prefix outside the scripts directory had always shipped as `0644`, and the
+mode-faithful self-test made that a build failure with nothing to declare. Top-level
+`executablePaths` now names such files under `venv/`; see
+[`../decisions/environment-executable-paths.md`](../decisions/environment-executable-paths.md).
+Real smoke on 2026-11-05 (Linux/WSL, packed tarball of `9582e80`, pixi 0.77.0, conda-pack 0.9.2):
+a native box whose execution binary is conda-forge `libtool 2.5.4`'s
+`venv/share/libtool/build-aux/config.guess`, installed `0755` by conda. Undeclared, the build
+refuses it at the entry-point guard; declared, it builds in 1.4 s (2,792,682-byte archive, SHA-256
+`248da16e67b1f798d77055b881c656415328f1f38ac0836f1e9b21d27c088950`) with the helper `0755` and the
+undeclared `ltmain.sh` `0644` in the ZIP. The Node consumer under umask 077 verifies the signature,
+archive and 94 payload entries, restores `0755`, and runs it: exit 0, `x86_64-pc-linux-gnu`. A
+clean rebuild is byte-identical. Scripts and logs: `/home/lorenzo/scrollcase-executables-evidence/`
+(`envexec-*`).
+
+**Native Windows follow-up:** Python 62 pass + 6 skips; Node 577 pass, 56 fail, 13 skips;
+Rust 98 pass, 1 fail. All remaining native failures are blocked by this account's missing Windows
+symlink privilege, also observed on untouched main. A pre-existing fixture carrying a Windows
+interpreter path into a Linux scroll is corrected. Types, Action drift, Python packaging/mypy
+and Rust clippy pass. A native EXE archive/build/consumer smoke and identical rebuild pass with
+the environment installer stubbed. Full details and existing GitHub CI matrix coverage are in
+[`../history/windows-native-validation.md`](../history/windows-native-validation.md). The full
+Windows suites are not green on this account; no machine-wide setting or test guard was changed.
 
 **A box may now contain PyPI dependencies** — branch `pypi-licence-declaration`, unreleased.
 
@@ -96,9 +136,11 @@ Nothing is authorised and in progress. What is owed, in the order it was last di
 
 None. Two standing limits shape what can be proven locally rather than blocking work:
 
-- **Linux and Windows exist only in CI.** The local suite runs on macOS with the toolchain stubbed,
-  and `MTLCreateSystemDefaultDevice()` returns nil on the maintainer's Mac, so anything
-  GPU-touching fails locally and passes in CI.
+- **Native host coverage depends on the session.** The 2026-11-04 executable-member work ran on
+  Linux x86_64 in WSL and native Windows x86_64. Windows EXE execution passes, while link-dependent
+  native suites require a symlink-capable account. macOS native execution remains untested.
+  On the maintainer's Mac, `MTLCreateSystemDefaultDevice()` returns nil,
+  so GPU checks still require the appropriate CI host.
 - **The demo boxes cannot be rebuilt locally.** CI signs them with a private key held in a GitHub
   secret — deliberately. See
   [`../decisions/demo-boxes-are-signed-by-ci.md`](../decisions/demo-boxes-are-signed-by-ci.md).

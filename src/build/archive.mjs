@@ -22,8 +22,10 @@ import { findEntryThroughLink, findUnresolvableLink } from '../contract/links.mj
 import { isExecutablePayloadPath, runtimeAdapter } from '../contract/runtimes.mjs';
 import {
   FIXED_ARCHIVE_TIME,
+  assertPathWithoutLinks,
   collectEntries,
   collectFiles,
+  collectRegularFiles,
   fileExists,
   safeRelativePath,
   validateExtractedTree,
@@ -86,6 +88,27 @@ export function archiveMarksExecutable(adapter, runtimeId, declared, relativePat
     declaredExecutablePaths(runtimeId, adapter, declared),
     relativePath,
   );
+}
+
+/**
+ * Gives the build tree the exact regular-file modes the archive will carry.
+ *
+ * A self-test against extracted upstream modes can pass on a helper the consumer receives as
+ * 0644. Ask the archive's own rule before testing, rather than maintaining a second definition or
+ * extracting a second multi-gigabyte tree. Links are never chmodded through an alias. Windows
+ * decides executability by extension and has no POSIX permissions to normalize.
+ *
+ * @param {string} payloadDir
+ * @param {import('../contract/targets.mjs').BoxTargetAdapter} adapter
+ * @param {{ runtimeId: string, executablePaths?: readonly string[] }} options
+ * @returns {Promise<void>}
+ */
+export async function applyArchiveFileModes(payloadDir, adapter, { runtimeId, executablePaths: declared = [] }) {
+  if (adapter.host.platform === 'win32') return;
+  const rule = declaredExecutablePaths(runtimeId, adapter, declared);
+  for (const path of await collectRegularFiles(payloadDir)) {
+    await chmod(join(payloadDir, ...path.split('/')), archiveFileMode(adapter, path, rule) & 0o777);
+  }
 }
 
 /**
@@ -387,7 +410,7 @@ async function validateTarArchive(archivePath) {
  * @param {'zip' | 'tar' | 'tar.gz'} format
  * @param {string} destination
  * @param {number} [stripComponents]
- * @returns {Promise<void>}
+ * @returns {Promise<string[]>} extracted regular-file paths, relative to the destination
  */
 export async function extractScrollArchive(archivePath, format, destination, stripComponents = 0) {
   const tempRoot = await mkdtemp(join(tmpdir(), 'scrollcase-extract-'));
@@ -406,6 +429,10 @@ export async function extractScrollArchive(archivePath, format, destination, str
     } else {
       fail(`Unsupported archive format: ${format}`);
     }
+    // A box may carry checked prefix links, but an asset archive is copied into an existing tree.
+    // Copying a ZIP link would silently turn it into a regular file and conceal its origin from
+    // executable-member validation, so the same strict boundary applies to every asset format.
+    await validateExtractedTree(tempRoot);
 
     let source = tempRoot;
     for (let index = 0; index < stripComponents; index += 1) {
@@ -423,6 +450,7 @@ export async function extractScrollArchive(archivePath, format, destination, str
     const files = await collectFiles(source);
     // Archives may add a subtree beside verified assets, but must never replace those assets.
     for (const file of files) {
+      await assertPathWithoutLinks(destination, file, 'Scroll archive entry', { allowMissing: true });
       if (await fileExists(join(destination, ...file.split('/')))) {
         fail(`Scroll archive entry already exists in destination: ${file}`);
       }
@@ -433,6 +461,7 @@ export async function extractScrollArchive(archivePath, format, destination, str
       await mkdir(dirname(outputPath), { recursive: true });
       await copyFile(join(source, ...file.split('/')), outputPath, constants.COPYFILE_EXCL);
     }
+    return files;
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

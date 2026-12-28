@@ -665,6 +665,46 @@ does not grant it by default: an entitlement is a security decision about the ca
 signing in the consuming application after extraction, which is too late — notarization inspects
 the application before anything is extracted.
 
+## Expanded executable members are declared beside their archive
+
+`assetArchives[].executables` names regular members relative to the destination after stripping.
+The build validates their origin and survival through pruning, then adds them to the same mode
+rule as executable assets and local files. Upstream permission bits never decide what ships.
+Windows checks the declarations too, while continuing to decide executability by extension.
+
+**Rejected:** a top-level executable-path list, which separates a member from the archive that
+must supply it; and inheriting upstream modes, which would make the declaration incomplete and
+let extraction behavior determine the result. The optional build-input field stays in version 3:
+signed documents and ZIP interpretation are unchanged, older builders refuse the new property,
+and existing consumers already preserve its synthesized executable bit.
+
+## Environment executables have a list of their own
+
+A package can install a helper binary in its own directory inside the prefix, outside the scripts
+directory the runtime rule covers. Such a file has no scroll entry to carry a flag, so top-level
+`executablePaths` names it: literal paths under `venv/`, checked as link-free regular files after
+pruning and added to the same mode rule. The reader refuses a path an asset, local file or archive
+destination owns, so this is not the top-level list rejected above — every executable still has
+exactly one declaration, on whatever supplies it.
+
+**Rejected:** globs, which would declare whatever the solve happened to produce rather than what
+the author reviewed; a literal path that moves with a new `python3.x` directory fails the build by
+name instead. **Rejected:** marking a whole package directory, which would make data files
+executable. Like the archive field, it is optional build input inside version 3.
+
+## A build self-test sees archive modes
+
+Before code signing, self-test and parity, the builder applies the archive writer's own mode rule
+to every regular payload file. Links are skipped, and Windows keeps its extension-based behavior.
+Modes are reapplied after probes and the final digest write so generated files also match. A
+helper whose executable bit was never declared therefore fails at build time, where an installed
+consumer already failed. The error points to the declarations while retaining the original cause.
+
+**Rejected:** validating an extracted second copy of the archive. That costs another full write,
+read and temporary multi-gigabyte tree to check a rule already centralized in `archiveFileMode`.
+Normalizing only declared files was also rejected: it would leave undeclared upstream executables
+available during self-testing and preserve the defect.
+
 ## Deliberately out of scope
 
 Publishing to object storage, downloading boxes, selecting or promoting a channel, updating an
